@@ -240,12 +240,18 @@
                 }
             }
             try {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), timeout);
-                const response = await this.api.fetch(url, {
-                    ...options,
-                    signal: controller.signal
-                });
+                // api.fetch proxies through the backend and ignores AbortSignal,
+                // so the timeout has to be enforced by racing it.
+                let timeoutId;
+                const response = await Promise.race([
+                    this.api.fetch(url, options),
+                    new Promise((_, reject) => {
+                        timeoutId = setTimeout(
+                            () => reject(new Error(`Request timed out after ${timeout}ms`)),
+                            timeout
+                        );
+                    })
+                ]);
                 clearTimeout(timeoutId);
                 if (cacheKey && response.ok) {
                     // api.fetch returns a plain object, not a real Response, so
@@ -338,46 +344,45 @@
             }
         }
 
-        async searchMonochrome(endpoint, query, limit) {
-            const url = `${endpoint}/search?q=${encodeURIComponent(query)}&limit=${limit}`;
-            const response = await this.makeRequest(url, {}, `monochrome_search_${query}_${limit}`);
-            if (!response.ok) throw new Error(`Monochrome search failed: ${response.status}`);
+        // Tidal cover fields are bare UUIDs, not URLs.
+        tidalCoverUrl(cover) {
+            if (!cover || typeof cover !== 'string') return null;
+            if (cover.startsWith('http')) return cover;
+            return `https://resources.tidal.com/images/${cover.replace(/-/g, '/')}/320x320.jpg`;
+        }
+
+        // Both Monochrome hosts and the qqdl/squid instances run hifi-api,
+        // which answers /search/?s=<query> with { data: { items: [...] } }.
+        parseHifiItems(data, sourceType) {
+            const items = data?.data?.items;
+            if (!Array.isArray(items)) return [];
+            return items.map(item => ({
+                id: item.id,
+                title: item.title,
+                artist: item.artist?.name || item.artists?.[0]?.name || 'Unknown',
+                album: item.album?.title || 'Unknown',
+                duration: item.duration,
+                cover: this.tidalCoverUrl(item.album?.cover),
+                type: 'track',
+                sourceId: item.id,
+                sourceType: sourceType
+            }));
+        }
+
+        async searchHifiCompatible(endpoint, query, limit, sourceType, cachePrefix) {
+            const url = `${endpoint}/search/?s=${encodeURIComponent(query)}&limit=${limit}`;
+            const response = await this.makeRequest(url, {}, `${cachePrefix}_${query}_${limit}`);
+            if (!response.ok) throw new Error(`${sourceType} search failed: ${response.status}`);
             const data = await response.json();
-            if (data.tracks && data.tracks.items) {
-                return data.tracks.items.map(track => ({
-                    id: track.id,
-                    title: track.title,
-                    artist: track.artist?.name || 'Unknown',
-                    album: track.album?.title || 'Unknown',
-                    duration: track.duration,
-                    cover: track.album?.cover || track.cover,
-                    type: 'track',
-                    sourceId: track.id,
-                    sourceType: 'monochrome'
-                }));
-            }
-            return [];
+            return this.parseHifiItems(data, sourceType).slice(0, limit);
+        }
+
+        async searchMonochrome(endpoint, query, limit) {
+            return this.searchHifiCompatible(endpoint, query, limit, 'monochrome', 'monochrome_search');
         }
 
         async searchHifiApi(endpoint, query, limit) {
-            const url = `${endpoint}/search/?query=${encodeURIComponent(query)}&limit=${limit}`;
-            const response = await this.makeRequest(url, {}, `hifi_search_${query}_${limit}`);
-            if (!response.ok) throw new Error(`Hi-Fi API search failed: ${response.status}`);
-            const data = await response.json();
-            if (data.items && Array.isArray(data.items)) {
-                return data.items.map(item => ({
-                    id: item.id,
-                    title: item.title,
-                    artist: item.artist?.name || item.artists?.[0]?.name || 'Unknown',
-                    album: item.album?.title || 'Unknown',
-                    duration: item.duration,
-                    cover: item.album?.cover,
-                    type: item.type || 'track',
-                    sourceId: item.id,
-                    sourceType: 'tidal'
-                }));
-            }
-            return [];
+            return this.searchHifiCompatible(endpoint, query, limit, 'tidal', 'hifi_search');
         }
 
         async searchUltramax(endpoint, query, limit) {
@@ -468,44 +473,70 @@
             }
         }
 
-        async resolveMonochromeStream(endpoint, trackId, quality) {
-            const cacheKey = `stream_monochrome_${trackId}_${quality}`;
+        decodeBase64(value) {
+            if (typeof atob === 'function') return atob(value);
+            return Buffer.from(value, 'base64').toString('binary');
+        }
+
+        // hifi-api returns the stream inside a base64 manifest. The BTS variant
+        // decodes to JSON holding a direct FLAC/AAC URL; the Hi-Res variant is a
+        // DASH manifest, which an <audio> element cannot play.
+        extractManifestUrl(payload) {
+            if (!payload || !payload.manifest) return null;
+            if (payload.manifestMimeType !== 'application/vnd.tidal.bts') return null;
+            try {
+                const manifest = JSON.parse(this.decodeBase64(payload.manifest));
+                return manifest.urls?.[0] || null;
+            } catch (e) {
+                console.warn('Failed to decode hifi-api manifest:', e);
+                return null;
+            }
+        }
+
+        async resolveHifiCompatibleStream(endpoint, trackId, quality, cacheKey, label) {
             const cached = await this.cache.get(cacheKey);
             if (cached) return cached;
-            const url = `${endpoint}/track/${trackId}?format=${quality.toLowerCase()}`;
-            const response = await this.makeRequest(url, {}, cacheKey);
-            if (!response.ok) throw new Error(`Monochrome stream failed: ${response.status}`);
-            const data = await response.json();
-            let streamUrl = data.url || data.stream_url || data.data?.url;
-            if (streamUrl) {
-                await this.cache.set(cacheKey, streamUrl);
-                return streamUrl;
+
+            // HI_RES_LOSSLESS answers with DASH, so fall back to the directly
+            // playable LOSSLESS manifest when the preferred quality yields none.
+            const qualities = [quality];
+            if (quality !== 'LOSSLESS') qualities.push('LOSSLESS');
+
+            let lastStatus = null;
+            for (const q of qualities) {
+                const url = `${endpoint}/track/?id=${trackId}&quality=${q}`;
+                const response = await this.makeRequest(url, {});
+                if (!response.ok) {
+                    lastStatus = response.status;
+                    continue;
+                }
+                const data = await response.json();
+                if (data.detail) {
+                    throw new Error(`${label} upstream error: ${data.detail}`);
+                }
+                const streamUrl = this.extractManifestUrl(data.data);
+                if (streamUrl) {
+                    await this.cache.set(cacheKey, streamUrl);
+                    return streamUrl;
+                }
             }
-            throw new Error('No stream URL found in Monochrome response');
+            throw new Error(
+                lastStatus
+                    ? `${label} stream failed: ${lastStatus}`
+                    : `No playable stream URL in ${label} response`
+            );
+        }
+
+        async resolveMonochromeStream(endpoint, trackId, quality) {
+            return this.resolveHifiCompatibleStream(
+                endpoint, trackId, quality, `stream_monochrome_${trackId}_${quality}`, 'Monochrome'
+            );
         }
 
         async resolveHifiApiStream(endpoint, trackId, quality) {
-            const cacheKey = `stream_hifi_${trackId}_${quality}`;
-            const cached = await this.cache.get(cacheKey);
-            if (cached) return cached;
-            const url = `${endpoint}/track/?id=${trackId}&quality=${quality}`;
-            const response = await this.makeRequest(url, {}, cacheKey);
-            if (!response.ok) throw new Error(`Hi-Fi API stream failed: ${response.status}`);
-            const data = await response.json();
-            if (data.data && data.data.streamUrl) {
-                await this.cache.set(cacheKey, data.data.streamUrl);
-                return data.data.streamUrl;
-            }
-            if (data.data && data.data.manifests) {
-                const manifestUrl = data.data.manifests.find(m =>
-                    m.format === quality || m.format === quality.toUpperCase()
-                )?.url;
-                if (manifestUrl) {
-                    await this.cache.set(cacheKey, manifestUrl);
-                    return manifestUrl;
-                }
-            }
-            throw new Error('No stream URL found in Hi-Fi API response');
+            return this.resolveHifiCompatibleStream(
+                endpoint, trackId, quality, `stream_hifi_${trackId}_${quality}`, 'Hi-Fi API'
+            );
         }
 
         async resolveUltramaxStream(endpoint, trackId, quality) {

@@ -40,6 +40,15 @@ Then restart Audion and enable the plugin.
 | Ultramax | FLAC (free accounts) | Self-host required |
 | Qobuz | 24-bit/192kHz FLAC | User-configured |
 
+> **Note on the bundled endpoints:** the Monochrome and Hi-Fi API hosts above
+> all run [hifi-api](https://github.com/uimaxbai/hifi-api), which proxies Tidal
+> using its own account token. As of this writing most of the `qqdl.site` /
+> `squid.wtf` hosts no longer resolve, and the Monochrome hosts answer search
+> but return an upstream error for `/track/` — Tidal has been blocking the
+> accounts these proxies depend on. **Search will work; playback needs an
+> instance with a working upstream.** Self-host `hifi-api` with your own Tidal
+> token and add it under ⚙️ → Custom Endpoints.
+
 ## License
 
 MIT License - see LICENSE file
