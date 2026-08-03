@@ -1,0 +1,23 @@
+{
+  "name": "Universal Music Source",
+  "safe_name": "universal-music-source",
+  "version": "1.0.0",
+  "description": "Aggregate streaming from multiple sources (Monochrome, Hi-Fi API, Ultramax Deezer, Qobuz) with smart fallback for lossless audio",
+  "author": "kipavy",
+  "entry": "index.js",
+  "type": "js",
+  "category": "audio",
+  "permissions": [
+    "player:read",
+    "player:control",
+    "library:read",
+    "library:write",
+    "network:fetch",
+    "ui:inject",
+    "storage:local",
+    "system:notify"
+  ],
+  "repo": "https://github.com/kipavy/audion-universal-music-source.git",
+  "repository": "https://github.com/kipavy/audion-universal-music-source.git",
+  "tags": ["streaming", "lossless", "flac", "multi-source", "tidal", "qobuz", "deezer", "amazon-music"]
+}
