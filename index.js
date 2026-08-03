@@ -363,6 +363,7 @@
                 album: item.album?.title || 'Unknown',
                 duration: item.duration,
                 cover: this.tidalCoverUrl(item.album?.cover),
+                isrc: item.isrc || null,
                 type: 'track',
                 sourceId: item.id,
                 sourceType: sourceType
@@ -610,6 +611,8 @@
         }
     }
 
+    const SEARCH_SOURCE_ID = 'universal-music-source';
+
     const UniversalMusicSourcePlugin = {
         name: 'Universal Music Source',
 
@@ -625,12 +628,14 @@
         },
 
         async start() {
+            this.registerSearchSource();
             this.addSettingsUI();
             this.addSearchUI();
             console.log('Universal Music Source started');
         },
 
         async stop() {
+            this.unregisterSearchSource();
             this.removeUI();
             console.log('Universal Music Source stopped');
         },
@@ -673,6 +678,122 @@
                 };
                 return await this.sourceManager.resolveStreamWithFallback(track, options);
             });
+        },
+
+        // Audion fans a query out to every registered source and expects
+        // exactly one result back per source, so pick the single best match.
+        registerSearchSource() {
+            if (!this.api.search || typeof this.api.search.registerSource !== 'function') {
+                console.warn('Search source registry unavailable; skipping registration');
+                return;
+            }
+            this.api.search.registerSource(SEARCH_SOURCE_ID, (query, onResult) => {
+                let reported = false;
+                const report = (result) => {
+                    if (reported) return;
+                    reported = true;
+                    onResult({ sourceId: SEARCH_SOURCE_ID, ...result });
+                };
+
+                const terms = [query.artist, query.title].filter(Boolean).join(' ').trim();
+                if (!terms) {
+                    report({ status: 'not_found' });
+                    return;
+                }
+
+                this.sourceManager.search(terms, 25)
+                    .then(results => {
+                        const best = this.pickBestMatch(query, results);
+                        if (!best) {
+                            report({ status: 'not_found' });
+                            return;
+                        }
+                        report({
+                            status: 'success',
+                            title: best.track.title,
+                            artist: best.track.artist,
+                            album: best.track.album,
+                            duration: best.track.duration,
+                            external_id: String(best.track.sourceId || best.track.id),
+                            source_type: best.track.sourceType || best.track.source,
+                            cover_url: best.track.cover || null,
+                            score: best.score,
+                            metadata_json: {
+                                isrc: best.track.isrc || null,
+                                ums_source: best.track.source
+                            },
+                            raw: best.track
+                        });
+                    })
+                    .catch(e => {
+                        console.warn('Search source query failed:', e);
+                        report({ status: 'error', error: e });
+                    });
+            });
+        },
+
+        unregisterSearchSource() {
+            if (this.api.search && typeof this.api.search.unregisterSource === 'function') {
+                this.api.search.unregisterSource(SEARCH_SOURCE_ID);
+            }
+        },
+
+        normalizeTitle(value) {
+            return String(value || '')
+                .toLowerCase()
+                .normalize('NFKD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .replace(/\((feat|ft|with)[^)]*\)/g, '')
+                .replace(/\b(remaster(ed)?|explicit|album version)\b[^)]*/g, '')
+                .replace(/[^a-z0-9]+/g, ' ')
+                .trim();
+        },
+
+        textScore(a, b) {
+            const x = this.normalizeTitle(a);
+            const y = this.normalizeTitle(b);
+            if (!x || !y) return 0;
+            if (x === y) return 1;
+            if (x.startsWith(y) || y.startsWith(x)) return 0.8;
+            if (x.includes(y) || y.includes(x)) return 0.6;
+            return 0;
+        },
+
+        pickBestMatch(query, results) {
+            if (!Array.isArray(results) || results.length === 0) return null;
+
+            // An ISRC match is authoritative; nothing else needs weighing.
+            if (query.isrc) {
+                const exact = results.find(
+                    r => r.isrc && r.isrc.toUpperCase() === String(query.isrc).toUpperCase()
+                );
+                if (exact) return { track: exact, score: 1 };
+            }
+
+            let best = null;
+            for (const track of results) {
+                const titleScore = this.textScore(track.title, query.title);
+                if (titleScore === 0) continue;
+
+                let artistScore = 0.5;
+                if (query.artist) {
+                    artistScore = this.textScore(track.artist, query.artist);
+                    if (artistScore === 0) continue;
+                }
+
+                let durationScore = 0.5;
+                if (query.duration_ms && track.duration) {
+                    const delta = Math.abs(track.duration - query.duration_ms / 1000);
+                    durationScore = delta <= 3 ? 1 : delta <= 10 ? 0.6 : 0;
+                }
+
+                const score = titleScore * 0.5 + artistScore * 0.3 + durationScore * 0.2;
+                if (!best || score > best.score) {
+                    best = { track, score };
+                }
+            }
+
+            return best && best.score >= 0.5 ? best : null;
         },
 
         registerInterPluginRequests() {
