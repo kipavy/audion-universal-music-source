@@ -60,13 +60,19 @@
             this.prefix = 'ums_cache_';
         }
 
+        categoryFor(key) {
+            if (key.startsWith('stream_')) return 'streamUrls';
+            if (key.includes('search')) return 'searchResults';
+            return 'metadata';
+        }
+
         async get(key) {
             try {
                 const cached = await this.api.storage.get(this.prefix + key);
                 if (cached) {
                     const { value, timestamp } = JSON.parse(cached);
                     const age = Date.now() - timestamp;
-                    const maxAge = this.ttl[key] || 300;
+                    const maxAge = this.ttl[this.categoryFor(key)] || 300;
                     if (age < maxAge * 1000) {
                         return value;
                     }
@@ -84,8 +90,26 @@
                     timestamp: Date.now()
                 };
                 await this.api.storage.set(this.prefix + key, JSON.stringify(cacheEntry));
+                await this.trackKey(key);
             } catch (e) {
                 console.warn('Cache write error:', e);
+            }
+        }
+
+        async trackKey(key) {
+            const indexKey = this.prefix + 'cache_keys';
+            const existing = await this.api.storage.get(indexKey);
+            let keys = [];
+            if (existing) {
+                try {
+                    keys = JSON.parse(existing);
+                } catch (e) {
+                    keys = [];
+                }
+            }
+            if (!keys.includes(key)) {
+                keys.push(key);
+                await this.api.storage.set(indexKey, JSON.stringify(keys));
             }
         }
 
@@ -393,8 +417,19 @@
             return null;
         }
 
-        async resolveStream(source, trackId, options = {}) {
-            const quality = options.quality || this.config.quality[source];
+        normalizeSource(source) {
+            const aliases = {
+                tidal: 'hifi-api',
+                deezer: 'ultramax',
+                spotify: 'hifi-api'
+            };
+            return aliases[source] || source;
+        }
+
+        async resolveStream(rawSource, trackId, options = {}) {
+            const source = this.normalizeSource(rawSource);
+            const qualityKey = source === 'hifi-api' ? 'hifiApi' : source;
+            const quality = options.quality || this.config.quality[qualityKey];
             try {
                 const endpoint = await this.getWorkingEndpoint(source);
                 if (!endpoint) return null;
@@ -496,12 +531,20 @@
 
         async resolveStreamWithFallback(track, options = {}) {
             const sourcesToTry = [];
+            const seen = new Set();
+            const addCandidate = (source, id) => {
+                const normalized = this.normalizeSource(source);
+                const key = `${normalized}_${id}`;
+                if (!id || seen.has(key)) return;
+                seen.add(key);
+                sourcesToTry.push({ source: normalized, id });
+            };
             if (track.sourceType && track.sourceId) {
-                sourcesToTry.push({ source: track.sourceType, id: track.sourceId });
+                addCandidate(track.sourceType, track.sourceId);
             }
             if (track.id) {
                 Object.keys(this.config.sourcePriority).forEach(source => {
-                    sourcesToTry.push({ source, id: track.id });
+                    addCandidate(source, track.id);
                 });
             }
             sourcesToTry.sort((a, b) => {
@@ -530,7 +573,8 @@
 
         async init(api) {
             this.api = api;
-            this.config = { ...DEFAULT_CONFIG };
+            this.config = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+            await this.loadConfig();
             this.sourceManager = new SourceManager(api, this.config);
             await this.sourceManager.init();
             this.registerStreamResolver();
@@ -733,4 +777,355 @@
                     container.querySelector('#ums-endpoint-input').value = '';
                     this.api.notifications.show(`Added ${source} endpoint`);
                 } catch (e) {
-                    this.api.notifications
+                    this.api.notifications.show(`Failed to add endpoint: ${e.message}`);
+                }
+            });
+
+            container.querySelector('#ums-save-settings').addEventListener('click', async () => {
+                this.config.quality.monochrome = container.querySelector('#ums-quality-monochrome').value;
+                this.config.quality.hifiApi = container.querySelector('#ums-quality-hifi').value;
+                this.config.quality.ultramax = container.querySelector('#ums-quality-ultramax').value;
+                this.config.quality.qobuz = parseInt(container.querySelector('#ums-quality-qobuz').value, 10);
+                try {
+                    await this.saveConfig();
+                    this.api.notifications.show('Settings saved');
+                } catch (e) {
+                    this.api.notifications.show(`Failed to save settings: ${e.message}`);
+                }
+            });
+
+            container.querySelector('#ums-clear-cache').addEventListener('click', async () => {
+                try {
+                    await this.sourceManager.cache.clear();
+                    this.api.notifications.show('Cache cleared');
+                } catch (e) {
+                    this.api.notifications.show(`Failed to clear cache: ${e.message}`);
+                }
+            });
+
+            container.querySelector('#ums-endpoint-input').addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    container.querySelector('#ums-add-endpoint').click();
+                }
+            });
+
+            this.applyQualityToUI(container);
+            this.refreshEndpointsList(container);
+        },
+
+        applyQualityToUI(container) {
+            const map = {
+                '#ums-quality-monochrome': String(this.config.quality.monochrome),
+                '#ums-quality-hifi': String(this.config.quality.hifiApi),
+                '#ums-quality-ultramax': String(this.config.quality.ultramax),
+                '#ums-quality-qobuz': String(this.config.quality.qobuz)
+            };
+            Object.entries(map).forEach(([selector, value]) => {
+                const select = container.querySelector(selector);
+                if (select) select.value = value;
+            });
+        },
+
+        refreshEndpointsList(container) {
+            const list = container.querySelector('#ums-endpoints-list');
+            if (!list) return;
+            list.innerHTML = '';
+
+            const endpoints = this.sourceManager.activeEndpoints || {};
+            const hasAny = Object.values(endpoints).some(urls => urls && urls.length > 0);
+            if (!hasAny) {
+                const empty = document.createElement('div');
+                empty.style.cssText = 'color: var(--text-secondary); font-size: 0.8em;';
+                empty.textContent = 'No endpoints configured';
+                list.appendChild(empty);
+                return;
+            }
+
+            Object.entries(endpoints).forEach(([source, urls]) => {
+                (urls || []).forEach(url => {
+                    const row = document.createElement('div');
+                    row.style.cssText = `
+                        display: flex; align-items: center; gap: var(--spacing-xs);
+                        padding: var(--spacing-xs) 0; font-size: 0.8em;
+                        color: var(--text-secondary);
+                    `;
+
+                    const label = document.createElement('span');
+                    label.style.cssText = 'flex-grow: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
+                    label.textContent = `${source}: ${url}`;
+                    label.title = url;
+
+                    const remove = document.createElement('button');
+                    remove.textContent = '✕';
+                    remove.title = 'Remove endpoint';
+                    remove.style.cssText = `
+                        background: none; border: none; cursor: pointer;
+                        color: var(--text-secondary); padding: 0 var(--spacing-xs);
+                    `;
+                    remove.addEventListener('click', async () => {
+                        await this.sourceManager.removeEndpoint(source, url);
+                        this.refreshEndpointsList(container);
+                        this.api.notifications.show(`Removed ${source} endpoint`);
+                    });
+
+                    row.appendChild(label);
+                    row.appendChild(remove);
+                    list.appendChild(row);
+                });
+            });
+        },
+
+        addSearchUI() {
+            const searchButton = document.createElement('button');
+            searchButton.id = 'ums-search-button';
+            searchButton.title = 'Universal Search';
+            searchButton.textContent = '🔍 Universal Search';
+            searchButton.style.cssText = `
+                padding: var(--spacing-xs) var(--spacing-sm);
+                background: var(--bg-surface); color: var(--text-primary);
+                border: 1px solid var(--border-color); border-radius: var(--radius-sm);
+                cursor: pointer;
+            `;
+            searchButton.addEventListener('click', () => this.openSearchPanel());
+
+            this.api.ui.registerSlot('player:right', searchButton, 10);
+            this.uiElements.push({ slot: 'player:right', element: searchButton });
+        },
+
+        openSearchPanel() {
+            if (this.searchPanel) {
+                this.searchPanel.style.display = 'flex';
+                this.searchPanel.querySelector('#ums-search-input').focus();
+                return;
+            }
+
+            const panel = document.createElement('div');
+            panel.id = 'ums-search-panel';
+            panel.style.cssText = `
+                position: fixed; inset: 0; z-index: 9999;
+                display: flex; align-items: flex-start; justify-content: center;
+                background: rgba(0, 0, 0, 0.5); padding: 10vh var(--spacing-md);
+            `;
+
+            const dialog = document.createElement('div');
+            dialog.style.cssText = `
+                width: 100%; max-width: 640px; max-height: 70vh;
+                display: flex; flex-direction: column;
+                background: var(--bg-surface); color: var(--text-primary);
+                border: 1px solid var(--border-color); border-radius: var(--radius-md);
+                padding: var(--spacing-md); overflow: hidden;
+            `;
+            dialog.innerHTML = `
+                <div style="display: flex; gap: var(--spacing-xs); margin-bottom: var(--spacing-sm);">
+                    <input type="text" id="ums-search-input" placeholder="Search tracks, albums, artists…"
+                        style="
+                            flex-grow: 1; padding: var(--spacing-xs) var(--spacing-sm);
+                            background: var(--bg-base); color: var(--text-primary);
+                            border: 1px solid var(--border-color); border-radius: var(--radius-sm);
+                        ">
+                    <button id="ums-search-submit" style="
+                        padding: var(--spacing-xs) var(--spacing-sm);
+                        background: var(--accent-primary); color: white;
+                        border: none; border-radius: var(--radius-sm); cursor: pointer;
+                    ">Search</button>
+                    <button id="ums-search-close" style="
+                        padding: var(--spacing-xs) var(--spacing-sm);
+                        background: none; color: var(--text-secondary);
+                        border: none; cursor: pointer;
+                    ">✕</button>
+                </div>
+                <div id="ums-search-status" style="color: var(--text-secondary); font-size: 0.8em;"></div>
+                <div id="ums-search-results" style="overflow-y: auto; margin-top: var(--spacing-sm);"></div>
+            `;
+
+            panel.appendChild(dialog);
+            document.body.appendChild(panel);
+            this.searchPanel = panel;
+
+            const close = () => { panel.style.display = 'none'; };
+            const input = dialog.querySelector('#ums-search-input');
+
+            dialog.querySelector('#ums-search-close').addEventListener('click', close);
+            panel.addEventListener('click', (e) => { if (e.target === panel) close(); });
+            panel.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+            dialog.querySelector('#ums-search-submit').addEventListener('click', () => this.runSearch(dialog));
+            input.addEventListener('keydown', (e) => { if (e.key === 'Enter') this.runSearch(dialog); });
+
+            input.focus();
+        },
+
+        async runSearch(dialog) {
+            const query = dialog.querySelector('#ums-search-input').value.trim();
+            const status = dialog.querySelector('#ums-search-status');
+            const list = dialog.querySelector('#ums-search-results');
+            if (!query) return;
+
+            status.textContent = 'Searching…';
+            list.innerHTML = '';
+
+            let results = [];
+            try {
+                results = await this.sourceManager.search(query, 25);
+            } catch (e) {
+                status.textContent = `Search failed: ${e.message}`;
+                return;
+            }
+
+            if (!results.length) {
+                status.textContent = 'No results found';
+                return;
+            }
+
+            status.textContent = `${results.length} result${results.length === 1 ? '' : 's'}`;
+            results.forEach(track => list.appendChild(this.buildResultRow(track)));
+        },
+
+        buildResultRow(track) {
+            const row = document.createElement('div');
+            row.style.cssText = `
+                display: flex; align-items: center; gap: var(--spacing-sm);
+                padding: var(--spacing-xs); border-radius: var(--radius-sm);
+                cursor: pointer;
+            `;
+            row.addEventListener('mouseenter', () => { row.style.background = 'var(--bg-base)'; });
+            row.addEventListener('mouseleave', () => { row.style.background = 'none'; });
+
+            if (track.cover) {
+                const cover = document.createElement('img');
+                cover.src = track.cover;
+                cover.alt = '';
+                cover.style.cssText = 'width: 40px; height: 40px; border-radius: var(--radius-sm); object-fit: cover;';
+                row.appendChild(cover);
+            }
+
+            const info = document.createElement('div');
+            info.style.cssText = 'flex-grow: 1; min-width: 0;';
+
+            const title = document.createElement('div');
+            title.style.cssText = 'overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
+            title.textContent = track.title || 'Unknown title';
+
+            const subtitle = document.createElement('div');
+            subtitle.style.cssText = 'color: var(--text-secondary); font-size: 0.8em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
+            subtitle.textContent = `${track.artist || 'Unknown'} — ${track.album || 'Unknown'} · ${track.source}`;
+
+            info.appendChild(title);
+            info.appendChild(subtitle);
+            row.appendChild(info);
+
+            const addButton = document.createElement('button');
+            addButton.textContent = '+';
+            addButton.title = 'Add to library';
+            addButton.style.cssText = `
+                background: none; border: 1px solid var(--border-color);
+                border-radius: var(--radius-sm); color: var(--text-primary);
+                cursor: pointer; padding: 0 var(--spacing-sm);
+            `;
+            addButton.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this.addToLibrary(track);
+            });
+            row.appendChild(addButton);
+
+            row.addEventListener('click', () => this.playTrack(track));
+            return row;
+        },
+
+        async playTrack(track) {
+            try {
+                const streamUrl = await this.sourceManager.resolveStreamWithFallback(track);
+                if (!streamUrl) {
+                    this.api.notifications.show(`No playable source for "${track.title}"`);
+                    return;
+                }
+                await this.api.player.play({
+                    url: streamUrl,
+                    title: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    duration: track.duration,
+                    cover: track.cover,
+                    sourceType: track.sourceType,
+                    sourceId: track.sourceId
+                });
+            } catch (e) {
+                console.error('Playback failed:', e);
+                this.api.notifications.show(`Playback failed: ${e.message}`);
+            }
+        },
+
+        async addToLibrary(track) {
+            try {
+                await this.api.library.addTrack({
+                    title: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    duration: track.duration,
+                    cover: track.cover,
+                    sourceType: track.sourceType,
+                    sourceId: track.sourceId,
+                    externalId: track.sourceId
+                });
+                this.api.notifications.show(`Added "${track.title}" to library`);
+            } catch (e) {
+                console.error('Add to library failed:', e);
+                this.api.notifications.show(`Failed to add to library: ${e.message}`);
+            }
+        },
+
+        async loadConfig() {
+            try {
+                const saved = await this.api.storage.get('ums_config');
+                if (!saved) return;
+                const parsed = JSON.parse(saved);
+                if (parsed.quality) {
+                    this.config.quality = { ...this.config.quality, ...parsed.quality };
+                }
+                if (parsed.sourcePriority) {
+                    this.config.sourcePriority = { ...this.config.sourcePriority, ...parsed.sourcePriority };
+                }
+            } catch (e) {
+                console.warn('Failed to load saved config:', e);
+            }
+        },
+
+        async saveConfig() {
+            await this.api.storage.set('ums_config', JSON.stringify({
+                quality: this.config.quality,
+                sourcePriority: this.config.sourcePriority
+            }));
+        },
+
+        removeUI() {
+            this.uiElements.forEach(({ slot, element }) => {
+                try {
+                    if (typeof this.api.ui.unregisterSlot === 'function') {
+                        this.api.ui.unregisterSlot(slot, element);
+                    } else if (element.parentNode) {
+                        element.parentNode.removeChild(element);
+                    }
+                } catch (e) {
+                    console.warn('Failed to remove UI element:', e);
+                }
+            });
+            this.uiElements = [];
+
+            if (this.searchPanel && this.searchPanel.parentNode) {
+                this.searchPanel.parentNode.removeChild(this.searchPanel);
+            }
+            this.searchPanel = null;
+        }
+    };
+
+    if (typeof module !== 'undefined' && module.exports) {
+        module.exports = UniversalMusicSourcePlugin;
+    }
+    if (typeof window !== 'undefined') {
+        window.UniversalMusicSourcePlugin = UniversalMusicSourcePlugin;
+        if (window.audion && typeof window.audion.registerPlugin === 'function') {
+            window.audion.registerPlugin(UniversalMusicSourcePlugin);
+        }
+    }
+
+    return UniversalMusicSourcePlugin;
+})();
