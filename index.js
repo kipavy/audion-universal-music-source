@@ -1060,21 +1060,37 @@
             });
         },
 
+        // Audion's own search bar only queries the local library, so this button
+        // is the only way in. It goes in the player bar and in the plugin
+        // drawer, which is where Audion users look for plugin UI.
         addSearchUI() {
-            const searchButton = document.createElement('button');
-            searchButton.id = 'ums-search-button';
-            searchButton.title = 'Universal Search';
-            searchButton.textContent = '🔍 Universal Search';
-            searchButton.style.cssText = `
-                padding: var(--spacing-xs) var(--spacing-sm);
-                background: var(--bg-surface); color: var(--text-primary);
-                border: 1px solid var(--border-color); border-radius: var(--radius-sm);
-                cursor: pointer;
-            `;
-            searchButton.addEventListener('click', () => this.openSearchPanel());
+            const makeButton = (label, extraCss) => {
+                const button = document.createElement('button');
+                button.title = 'Search all configured music sources';
+                button.textContent = label;
+                button.style.cssText = `
+                    padding: var(--spacing-xs) var(--spacing-sm);
+                    background: var(--bg-surface); color: var(--text-primary);
+                    border: 1px solid var(--border-color); border-radius: var(--radius-sm);
+                    cursor: pointer;
+                    ${extraCss || ''}
+                `;
+                button.addEventListener('click', () => this.openSearchPanel());
+                return button;
+            };
 
-            this.api.ui.registerSlot('playerbar:right', searchButton, 10);
-            this.uiElements.push({ slot: 'playerbar:right', element: searchButton });
+            const barButton = makeButton('🔍 Universal Search');
+            barButton.id = 'ums-search-button';
+            this.api.ui.registerSlot('playerbar:right', barButton, 10);
+            this.uiElements.push({ slot: 'playerbar:right', element: barButton });
+
+            const drawerButton = makeButton(
+                '🔍 Universal Search',
+                'width: 100%; text-align: left; margin: var(--spacing-xs) 0;'
+            );
+            drawerButton.id = 'ums-search-button-drawer';
+            this.api.ui.registerSlot('playerbar:menu', drawerButton, 10);
+            this.uiElements.push({ slot: 'playerbar:menu', element: drawerButton });
         },
 
         openSearchPanel() {
