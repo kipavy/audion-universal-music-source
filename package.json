@@ -1,0 +1,30 @@
+{
+  "name": "audion-universal-music-source",
+  "version": "1.0.0",
+  "description": "Audion plugin that aggregates multiple music sources (Monochrome, Hi-Fi API, Ultramax Deezer, Qobuz) with smart fallback for lossless streaming",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [
+    "audion",
+    "plugin",
+    "music",
+    "streaming",
+    "lossless",
+    "flac",
+    "tidal",
+    "qobuz",
+    "deezer"
+  ],
+  "author": "kipavy",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kipavy/audion-universal-music-source.git"
+  },
+  "bugs": {
+    "url": "https://github.com/kipavy/audion-universal-music-source/issues"
+  },
+  "homepage": "https://github.com/kipavy/audion-universal-music-source"
+}
