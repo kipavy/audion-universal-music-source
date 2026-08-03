@@ -62,9 +62,20 @@
         'https://hifi-one.spotisaver.net'
     ];
 
+    // api.storage only exists when storage:local is granted. Falling back to
+    // memory keeps search working instead of failing the whole plugin.
+    function createMemoryStorage() {
+        const map = new Map();
+        return {
+            get: async key => (map.has(key) ? map.get(key) : null),
+            set: async (key, value) => { map.set(key, value); },
+            isFallback: true
+        };
+    }
+
     class PluginCache {
-        constructor(api, ttlConfig) {
-            this.api = api;
+        constructor(storage, ttlConfig) {
+            this.api = { storage };
             this.ttl = ttlConfig;
             this.prefix = 'ums_cache_';
         }
@@ -162,10 +173,11 @@
     }
 
     class SourceManager {
-        constructor(api, config) {
+        constructor(api, config, storage) {
             this.api = api;
             this.config = config;
-            this.cache = new PluginCache(api, config.cache);
+            this.storage = storage || createMemoryStorage();
+            this.cache = new PluginCache(this.storage, config.cache);
             this.rateLimiter = new RateLimiter(config.rateLimit.maxRequestsPerMinute);
             this.activeEndpoints = {};
         }
@@ -177,7 +189,7 @@
                 ultramax: [...this.config.endpoints.ultramax],
                 qobuz: [...this.config.endpoints.qobuz]
             };
-            const savedEndpoints = await this.api.storage.get('ums_endpoints');
+            const savedEndpoints = await this.storage.get('ums_endpoints');
             if (savedEndpoints) {
                 try {
                     const parsed = JSON.parse(savedEndpoints);
@@ -206,7 +218,7 @@
         }
 
         async saveEndpoints() {
-            await this.api.storage.set('ums_endpoints', JSON.stringify(this.activeEndpoints));
+            await this.storage.set('ums_endpoints', JSON.stringify(this.activeEndpoints));
         }
 
         async addEndpoint(source, url) {
@@ -640,19 +652,65 @@
 
         async init(api) {
             this.api = api;
+            this.capabilities = this.reportCapabilities();
+            this.storage = api.storage || createMemoryStorage();
             this.config = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
             await this.loadConfig();
-            this.sourceManager = new SourceManager(api, this.config);
+            this.sourceManager = new SourceManager(api, this.config, this.storage);
             await this.sourceManager.init();
-            this.registerStreamResolver();
-            this.registerInterPluginRequests();
+            this.guard('registerStreamResolver', () => this.registerStreamResolver());
+            this.guard('registerInterPluginRequests', () => this.registerInterPluginRequests());
             console.log('Universal Music Source initialized');
         },
 
+        // The host calls start() without awaiting or catching, so an exception
+        // here is swallowed and every later step is skipped. Isolate each one.
+        guard(label, fn) {
+            try {
+                fn();
+                return true;
+            } catch (e) {
+                console.error(`[Universal Music Source] ${label} failed:`, e);
+                return false;
+            }
+        },
+
+        // Each API is only present when its permission was granted, so log what
+        // is actually available. Check this first if the UI does not appear.
+        reportCapabilities() {
+            const api = this.api;
+            const caps = {
+                'ui:inject -> api.ui': !!(api.ui && api.ui.registerSlot),
+                'storage:local -> api.storage': !!(api.storage && api.storage.get),
+                'network:fetch -> api.fetch': typeof api.fetch === 'function',
+                'player:control -> api.stream': !!(api.stream && api.stream.registerResolver),
+                'player:control -> api.player': !!(api.player && api.player.setTrack),
+                'library:write -> api.library': !!(api.library && api.library.addExternalTrack),
+                'search registry -> api.search': !!(api.search && api.search.registerSource)
+            };
+            console.log('[Universal Music Source] available APIs:', caps);
+
+            const missing = Object.keys(caps).filter(k => !caps[k]);
+            if (missing.length) {
+                console.warn(
+                    '[Universal Music Source] UNAVAILABLE (permission likely not granted): ' +
+                    missing.join(', ')
+                );
+            }
+            return caps;
+        },
+
         async start() {
-            this.registerSearchSource();
-            this.addSettingsUI();
-            this.addSearchUI();
+            if (!this.capabilities || !this.capabilities['ui:inject -> api.ui']) {
+                console.error(
+                    '[Universal Music Source] api.ui is unavailable, so no button can be ' +
+                    'added. Grant the ui:inject permission in Plugin Manager, then ' +
+                    'disable and re-enable the plugin.'
+                );
+            }
+            this.guard('registerSearchSource', () => this.registerSearchSource());
+            this.guard('addSettingsUI', () => this.addSettingsUI());
+            this.guard('addSearchUI', () => this.addSearchUI());
             console.log('Universal Music Source started');
         },
 
@@ -1064,6 +1122,9 @@
         // is the only way in. It goes in the player bar and in the plugin
         // drawer, which is where Audion users look for plugin UI.
         addSearchUI() {
+            if (!this.api.ui || typeof this.api.ui.registerSlot !== 'function') {
+                throw new Error('api.ui unavailable (ui:inject not granted)');
+            }
             const makeButton = (label, extraCss) => {
                 const button = document.createElement('button');
                 button.title = 'Search all configured music sources';
@@ -1277,7 +1338,7 @@
 
         async loadConfig() {
             try {
-                const saved = await this.api.storage.get('ums_config');
+                const saved = await this.storage.get('ums_config');
                 if (!saved) return;
                 const parsed = JSON.parse(saved);
                 if (parsed.quality) {
@@ -1292,7 +1353,7 @@
         },
 
         async saveConfig() {
-            await this.api.storage.set('ums_config', JSON.stringify({
+            await this.storage.set('ums_config', JSON.stringify({
                 quality: this.config.quality,
                 sourcePriority: this.config.sourcePriority
             }));
