@@ -114,14 +114,16 @@
         }
 
         async clear() {
+            // The plugin storage API only exposes get/set, so entries are
+            // blanked rather than deleted; get() treats an empty value as a miss.
             try {
                 const keys = await this.api.storage.get(this.prefix + 'cache_keys');
                 if (keys) {
                     const keyList = JSON.parse(keys);
                     for (const key of keyList) {
-                        await this.api.storage.remove(this.prefix + key);
+                        await this.api.storage.set(this.prefix + key, '');
                     }
-                    await this.api.storage.remove(this.prefix + 'cache_keys');
+                    await this.api.storage.set(this.prefix + 'cache_keys', '[]');
                 }
             } catch (e) {
                 console.warn('Cache clear error:', e);
@@ -186,24 +188,31 @@
         }
 
         async addEndpoint(source, url) {
-            if (!this.activeEndpoints[source]) {
-                this.activeEndpoints[source] = [];
+            const key = this.endpointKey(source);
+            if (!this.activeEndpoints[key]) {
+                this.activeEndpoints[key] = [];
             }
-            if (!this.activeEndpoints[source].includes(url)) {
-                this.activeEndpoints[source].push(url);
+            if (!this.activeEndpoints[key].includes(url)) {
+                this.activeEndpoints[key].push(url);
                 await this.saveEndpoints();
             }
         }
 
         async removeEndpoint(source, url) {
-            if (this.activeEndpoints[source]) {
-                this.activeEndpoints[source] = this.activeEndpoints[source].filter(u => u !== url);
+            const key = this.endpointKey(source);
+            if (this.activeEndpoints[key]) {
+                this.activeEndpoints[key] = this.activeEndpoints[key].filter(u => u !== url);
                 await this.saveEndpoints();
             }
         }
 
+        // sourcePriority uses 'hifi-api'; the endpoint map uses 'hifiApi'.
+        endpointKey(source) {
+            return source === 'hifi-api' ? 'hifiApi' : source;
+        }
+
         async getWorkingEndpoint(source) {
-            const endpoints = this.activeEndpoints[source] || [];
+            const endpoints = this.activeEndpoints[this.endpointKey(source)] || [];
             for (const endpoint of endpoints) {
                 try {
                     const testUrl = endpoint.endsWith('/') ? endpoint : endpoint + '/';
@@ -239,7 +248,9 @@
                 });
                 clearTimeout(timeoutId);
                 if (cacheKey && response.ok) {
-                    const data = await response.clone().json();
+                    // api.fetch returns a plain object, not a real Response, so
+                    // there is no clone(); json() re-parses a buffered string.
+                    const data = await response.json();
                     await this.cache.set(cacheKey, data);
                 }
                 return response;
@@ -775,9 +786,9 @@
                     await this.sourceManager.addEndpoint(source, endpoint);
                     this.refreshEndpointsList(container);
                     container.querySelector('#ums-endpoint-input').value = '';
-                    this.api.notifications.show(`Added ${source} endpoint`);
+                    this.notify(`Added ${source} endpoint`);
                 } catch (e) {
-                    this.api.notifications.show(`Failed to add endpoint: ${e.message}`);
+                    this.notify(`Failed to add endpoint: ${e.message}`);
                 }
             });
 
@@ -788,18 +799,18 @@
                 this.config.quality.qobuz = parseInt(container.querySelector('#ums-quality-qobuz').value, 10);
                 try {
                     await this.saveConfig();
-                    this.api.notifications.show('Settings saved');
+                    this.notify('Settings saved');
                 } catch (e) {
-                    this.api.notifications.show(`Failed to save settings: ${e.message}`);
+                    this.notify(`Failed to save settings: ${e.message}`);
                 }
             });
 
             container.querySelector('#ums-clear-cache').addEventListener('click', async () => {
                 try {
                     await this.sourceManager.cache.clear();
-                    this.api.notifications.show('Cache cleared');
+                    this.notify('Cache cleared');
                 } catch (e) {
-                    this.api.notifications.show(`Failed to clear cache: ${e.message}`);
+                    this.notify(`Failed to clear cache: ${e.message}`);
                 }
             });
 
@@ -865,7 +876,7 @@
                     remove.addEventListener('click', async () => {
                         await this.sourceManager.removeEndpoint(source, url);
                         this.refreshEndpointsList(container);
-                        this.api.notifications.show(`Removed ${source} endpoint`);
+                        this.notify(`Removed ${source} endpoint`);
                     });
 
                     row.appendChild(label);
@@ -888,8 +899,8 @@
             `;
             searchButton.addEventListener('click', () => this.openSearchPanel());
 
-            this.api.ui.registerSlot('player:right', searchButton, 10);
-            this.uiElements.push({ slot: 'player:right', element: searchButton });
+            this.api.ui.registerSlot('playerbar:right', searchButton, 10);
+            this.uiElements.push({ slot: 'playerbar:right', element: searchButton });
         },
 
         openSearchPanel() {
@@ -1035,41 +1046,42 @@
             try {
                 const streamUrl = await this.sourceManager.resolveStreamWithFallback(track);
                 if (!streamUrl) {
-                    this.api.notifications.show(`No playable source for "${track.title}"`);
+                    this.notify(`No playable source for "${track.title}"`);
                     return;
                 }
-                await this.api.player.play({
-                    url: streamUrl,
+                // api.player.play() takes no arguments; the track is staged first.
+                await this.api.player.setTrack({
                     title: track.title,
                     artist: track.artist,
                     album: track.album,
                     duration: track.duration,
-                    cover: track.cover,
-                    sourceType: track.sourceType,
-                    sourceId: track.sourceId
+                    cover_url: track.cover,
+                    source_type: track.sourceType || track.source,
+                    external_id: String(track.sourceId || track.id),
+                    stream_url: streamUrl
                 });
+                await this.api.player.play();
             } catch (e) {
                 console.error('Playback failed:', e);
-                this.api.notifications.show(`Playback failed: ${e.message}`);
+                this.notify(`Playback failed: ${e.message}`);
             }
         },
 
         async addToLibrary(track) {
             try {
-                await this.api.library.addTrack({
+                await this.api.library.addExternalTrack({
                     title: track.title,
                     artist: track.artist,
                     album: track.album,
                     duration: track.duration,
-                    cover: track.cover,
-                    sourceType: track.sourceType,
-                    sourceId: track.sourceId,
-                    externalId: track.sourceId
+                    cover_url: track.cover,
+                    source_type: track.sourceType || track.source,
+                    external_id: String(track.sourceId || track.id)
                 });
-                this.api.notifications.show(`Added "${track.title}" to library`);
+                this.notify(`Added "${track.title}" to library`);
             } catch (e) {
                 console.error('Add to library failed:', e);
-                this.api.notifications.show(`Failed to add to library: ${e.message}`);
+                this.notify(`Failed to add to library: ${e.message}`);
             }
         },
 
@@ -1096,11 +1108,19 @@
             }));
         },
 
+        // The runtime has no notification API; surface messages in the UI when
+        // one exists, and always log.
+        notify(message) {
+            console.log(`[Universal Music Source] ${message}`);
+            const status = this.searchPanel && this.searchPanel.querySelector('#ums-search-status');
+            if (status) status.textContent = message;
+        },
+
         removeUI() {
             this.uiElements.forEach(({ slot, element }) => {
                 try {
                     if (typeof this.api.ui.unregisterSlot === 'function') {
-                        this.api.ui.unregisterSlot(slot, element);
+                        this.api.ui.unregisterSlot(slot);
                     } else if (element.parentNode) {
                         element.parentNode.removeChild(element);
                     }
@@ -1117,14 +1137,17 @@
         }
     };
 
+    if (typeof Audion !== 'undefined' && Audion.register) {
+        Audion.register(UniversalMusicSourcePlugin);
+    } else if (typeof window !== 'undefined') {
+        // Legacy fallback: the runtime looks for the manifest name without
+        // spaces, or AudionPlugin.
+        window.UniversalMusicSource = UniversalMusicSourcePlugin;
+        window.AudionPlugin = UniversalMusicSourcePlugin;
+    }
+
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = UniversalMusicSourcePlugin;
-    }
-    if (typeof window !== 'undefined') {
-        window.UniversalMusicSourcePlugin = UniversalMusicSourcePlugin;
-        if (window.audion && typeof window.audion.registerPlugin === 'function') {
-            window.audion.registerPlugin(UniversalMusicSourcePlugin);
-        }
     }
 
     return UniversalMusicSourcePlugin;
