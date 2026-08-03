@@ -24,9 +24,12 @@
                 'https://api.monochrome.tf',
                 'https://monochrome-api.samidy.com'
             ],
-            // No public Hi-Fi API instance is reachable any more; see
-            // RETIRED_ENDPOINTS. Add your own under Settings -> Custom Endpoints.
-            hifiApi: [],
+            // Render-hosted hifi-api forks with a live Tidal upstream. Free tier,
+            // so they sleep when idle and the first request can be slow.
+            hifiApi: [
+                'https://hifi-api-w9y8.onrender.com',
+                'https://hifi-api-bffw.onrender.com'
+            ],
             ultramax: [],
             qobuz: []
         },
@@ -61,6 +64,9 @@
         'https://hund.qqdl.site',
         'https://hifi-one.spotisaver.net'
     ];
+
+    // How long a probed-good endpoint is reused before being re-checked.
+    const ENDPOINT_CACHE_MS = 60000;
 
     // api.storage only exists when storage:local is granted. Falling back to
     // memory keeps search working instead of failing the whole plugin.
@@ -180,6 +186,8 @@
             this.cache = new PluginCache(this.storage, config.cache);
             this.rateLimiter = new RateLimiter(config.rateLimit.maxRequestsPerMinute);
             this.activeEndpoints = {};
+            // Avoids re-probing every endpoint on each search and stream call.
+            this.endpointCache = {};
         }
 
         async init() {
@@ -223,6 +231,7 @@
 
         async addEndpoint(source, url) {
             const key = this.endpointKey(source);
+            this.endpointCache = {};
             if (!this.activeEndpoints[key]) {
                 this.activeEndpoints[key] = [];
             }
@@ -234,6 +243,7 @@
 
         async removeEndpoint(source, url) {
             const key = this.endpointKey(source);
+            this.endpointCache = {};
             if (this.activeEndpoints[key]) {
                 this.activeEndpoints[key] = this.activeEndpoints[key].filter(u => u !== url);
                 await this.saveEndpoints();
@@ -246,16 +256,29 @@
         }
 
         async getWorkingEndpoint(source) {
-            const endpoints = this.activeEndpoints[this.endpointKey(source)] || [];
-            for (const endpoint of endpoints) {
-                try {
-                    const testUrl = endpoint.endsWith('/') ? endpoint : endpoint + '/';
-                    const response = await this.makeRequest(testUrl, { method: 'GET' }, null, 2000);
-                    if (response.ok) {
-                        return endpoint;
+            const key = this.endpointKey(source);
+            const endpoints = this.activeEndpoints[key] || [];
+            if (endpoints.length === 0) return null;
+
+            const cached = this.endpointCache[key];
+            if (cached && Date.now() - cached.at < ENDPOINT_CACHE_MS) {
+                return cached.url;
+            }
+
+            // Fast pass first; if nothing answers, retry patiently, since a
+            // sleeping free-tier host can take half a minute to wake up.
+            for (const timeout of [3000, 25000]) {
+                for (const endpoint of endpoints) {
+                    try {
+                        const testUrl = endpoint.endsWith('/') ? endpoint : endpoint + '/';
+                        const response = await this.makeRequest(testUrl, { method: 'GET' }, null, timeout);
+                        if (response.ok) {
+                            this.endpointCache[key] = { url: endpoint, at: Date.now() };
+                            return endpoint;
+                        }
+                    } catch (e) {
+                        continue;
                     }
-                } catch (e) {
-                    continue;
                 }
             }
             return null;

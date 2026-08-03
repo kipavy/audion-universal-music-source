@@ -33,27 +33,34 @@ Then restart Audion and enable the plugin.
 
 ## Supported Sources
 
-| Source | Quality | Bundled Instances |
-|--------|---------|-------------------|
-| Monochrome | 24-bit/192kHz FLAC | api.monochrome.tf, monochrome-api.samidy.com |
-| Hi-Fi API | FLAC, FLAC_HIRES | none — add your own |
-| Ultramax | FLAC (free accounts) | Self-host required |
-| Qobuz | 24-bit/192kHz FLAC | User-configured |
+| Source | Quality | Bundled Instances | Streams? |
+|--------|---------|-------------------|----------|
+| Hi-Fi API | AAC 320 (account tier) | hifi-api-w9y8, hifi-api-bffw (onrender.com) | ✅ yes |
+| Monochrome | — | api.monochrome.tf, monochrome-api.samidy.com | search only |
+| Ultramax | FLAC (free accounts) | Self-host required | untested |
+| Qobuz | 24-bit/192kHz FLAC | User-configured | untested |
 
-> **State of the public instances.** Both Monochrome hosts run
-> [hifi-api](https://github.com/uimaxbai/hifi-api), which proxies Tidal with its
-> own account token. They answer search fine but return `Upstream API error` for
-> `/track/`, so **search works and playback does not**.
+> **State of the public instances.** Everything here proxies Tidal through
+> [hifi-api](https://github.com/uimaxbai/hifi-api) using its own account, so what
+> works depends entirely on whether that account is still alive.
 >
-> The Hi-Fi API list shipped empty as of v1.1.1 because every host that used to
-> be there is gone: `hifi.geeked.wtf`, `katze`/`hund.qqdl.site`,
-> `triton.squid.wtf` and `hifi-one.spotisaver.net` no longer resolve at all, and
-> `wolf`/`maus`/`vogel.qqdl.site` sit behind a Cloudflare bot challenge that
-> never returns JSON. Retired hosts are also stripped from saved settings on
-> startup so they stop costing you a timeout on every search.
+> The two `onrender.com` instances have a working upstream and serve real audio.
+> They run on a free tier, so they sleep when idle — the plugin does a fast probe
+> and then retries patiently to let a sleeping host wake, and caches whichever
+> endpoint answered. Their Tidal account is a lower tier, so `/track/` returns
+> AAC 320 even when LOSSLESS is requested.
 >
-> For working playback, self-host `hifi-api` with your own Tidal token and add
-> it under ⚙️ → Custom Endpoints.
+> Both Monochrome hosts answer `/search/` and `/info/` but return
+> `Upstream API error` for `/track/` — their account is blocked. They stay in the
+> list because search still works and the fallback resolves the same Tidal ID
+> through a working instance.
+>
+> Retired hosts (`hifi.geeked.wtf`, `katze`/`hund.qqdl.site`, `triton.squid.wtf`,
+> `hifi-one.spotisaver.net` — all NXDOMAIN; `wolf`/`maus`/`vogel.qqdl.site` —
+> Cloudflare bot challenge) are stripped from saved settings on startup.
+>
+> If these break too, self-host `hifi-api` with your own Tidal token and add it
+> under ⚙️ → Custom Endpoints.
 
 ## License
 
