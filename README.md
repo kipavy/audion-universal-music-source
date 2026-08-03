@@ -33,21 +33,27 @@ Then restart Audion and enable the plugin.
 
 ## Supported Sources
 
-| Source | Quality | Public Instances |
-|--------|---------|------------------|
+| Source | Quality | Bundled Instances |
+|--------|---------|-------------------|
 | Monochrome | 24-bit/192kHz FLAC | api.monochrome.tf, monochrome-api.samidy.com |
-| Hi-Fi API | FLAC, FLAC_HIRES | triton.squid.wtf, hifi.geeked.wtf, qqdl.site instances |
+| Hi-Fi API | FLAC, FLAC_HIRES | none — add your own |
 | Ultramax | FLAC (free accounts) | Self-host required |
 | Qobuz | 24-bit/192kHz FLAC | User-configured |
 
-> **Note on the bundled endpoints:** the Monochrome and Hi-Fi API hosts above
-> all run [hifi-api](https://github.com/uimaxbai/hifi-api), which proxies Tidal
-> using its own account token. As of this writing most of the `qqdl.site` /
-> `squid.wtf` hosts no longer resolve, and the Monochrome hosts answer search
-> but return an upstream error for `/track/` — Tidal has been blocking the
-> accounts these proxies depend on. **Search will work; playback needs an
-> instance with a working upstream.** Self-host `hifi-api` with your own Tidal
-> token and add it under ⚙️ → Custom Endpoints.
+> **State of the public instances.** Both Monochrome hosts run
+> [hifi-api](https://github.com/uimaxbai/hifi-api), which proxies Tidal with its
+> own account token. They answer search fine but return `Upstream API error` for
+> `/track/`, so **search works and playback does not**.
+>
+> The Hi-Fi API list shipped empty as of v1.1.1 because every host that used to
+> be there is gone: `hifi.geeked.wtf`, `katze`/`hund.qqdl.site`,
+> `triton.squid.wtf` and `hifi-one.spotisaver.net` no longer resolve at all, and
+> `wolf`/`maus`/`vogel.qqdl.site` sit behind a Cloudflare bot challenge that
+> never returns JSON. Retired hosts are also stripped from saved settings on
+> startup so they stop costing you a timeout on every search.
+>
+> For working playback, self-host `hifi-api` with your own Tidal token and add
+> it under ⚙️ → Custom Endpoints.
 
 ## License
 

@@ -24,16 +24,9 @@
                 'https://api.monochrome.tf',
                 'https://monochrome-api.samidy.com'
             ],
-            hifiApi: [
-                'https://triton.squid.wtf',
-                'https://hifi.geeked.wtf',
-                'https://wolf.qqdl.site',
-                'https://maus.qqdl.site',
-                'https://vogel.qqdl.site',
-                'https://katze.qqdl.site',
-                'https://hund.qqdl.site',
-                'https://hifi-one.spotisaver.net'
-            ],
+            // No public Hi-Fi API instance is reachable any more; see
+            // RETIRED_ENDPOINTS. Add your own under Settings -> Custom Endpoints.
+            hifiApi: [],
             ultramax: [],
             qobuz: []
         },
@@ -52,6 +45,22 @@
             maxRequestsPerMinute: 60
         }
     };
+
+    // Hosts that shipped as defaults but are no longer usable. They are stripped
+    // from persisted settings too, so an earlier install does not keep timing
+    // out on them. Re-adding one by hand still works.
+    //   NXDOMAIN: geeked.wtf, katze/hund.qqdl.site, triton.squid.wtf, spotisaver
+    //   Cloudflare bot challenge (never returns JSON): wolf/maus/vogel.qqdl.site
+    const RETIRED_ENDPOINTS = [
+        'https://triton.squid.wtf',
+        'https://hifi.geeked.wtf',
+        'https://wolf.qqdl.site',
+        'https://maus.qqdl.site',
+        'https://vogel.qqdl.site',
+        'https://katze.qqdl.site',
+        'https://hund.qqdl.site',
+        'https://hifi-one.spotisaver.net'
+    ];
 
     class PluginCache {
         constructor(api, ttlConfig) {
@@ -172,11 +181,24 @@
             if (savedEndpoints) {
                 try {
                     const parsed = JSON.parse(savedEndpoints);
+                    let pruned = false;
                     Object.keys(parsed).forEach(source => {
-                        if (parsed[source] && parsed[source].length > 0) {
-                            this.activeEndpoints[source] = parsed[source];
+                        if (!Array.isArray(parsed[source])) return;
+                        const kept = parsed[source].filter(url => {
+                            const dead = RETIRED_ENDPOINTS.includes(url.replace(/\/$/, ''));
+                            if (dead) pruned = true;
+                            return !dead;
+                        });
+                        if (kept.length > 0) {
+                            this.activeEndpoints[source] = kept;
+                        } else if (parsed[source].length > 0) {
+                            this.activeEndpoints[source] = [];
                         }
                     });
+                    if (pruned) {
+                        console.log('Removed retired endpoints from saved settings');
+                        await this.saveEndpoints();
+                    }
                 } catch (e) {
                     console.warn('Failed to parse saved endpoints:', e);
                 }
